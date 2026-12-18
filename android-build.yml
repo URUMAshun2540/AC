@@ -1,0 +1,431 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+
+env:
+  ABI: arm64-v8a
+  API: 24
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Install Android NDK
+        run: |
+          set -e
+          test -d source/src || { echo "source/src not found - wrong repo?"; exit 1; }
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "NDK=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+      - name: Build native dependencies
+        run: |
+          set -eo pipefail
+          mkdir -p deps && cd deps
+          PREFIX="$PWD/prefix"
+          mkdir -p "$PREFIX/lib"
+          TC="$NDK/build/cmake/android.toolchain.cmake"
+          COMMON="-DCMAKE_TOOLCHAIN_FILE=$TC -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-$API -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PREFIX -DCMAKE_PREFIX_PATH=$PREFIX -DCMAKE_FIND_ROOT_PATH=$PREFIX -DBUILD_SHARED_LIBS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+
+          git clone --depth 1 --branch release-2.30.6 https://github.com/libsdl-org/SDL.git SDL
+          git clone --depth 1 --branch release-2.8.2 https://github.com/libsdl-org/SDL_image.git SDL_image
+          git clone --depth 1 --branch 1.23.1 https://github.com/kcat/openal-soft.git openal
+          git clone --depth 1 --branch v1.3.5 https://github.com/xiph/ogg.git ogg
+          git clone --depth 1 --branch v1.3.7 https://github.com/xiph/vorbis.git vorbis
+          git clone --depth 1 https://github.com/ptitSeb/gl4es.git gl4es
+
+          echo "::group::ogg"
+          cmake -S ogg -B build-ogg $COMMON -DINSTALL_DOCS=OFF
+          cmake --build build-ogg -j4 --target install
+          echo "::endgroup::"
+
+          echo "::group::vorbis"
+          cmake -S vorbis -B build-vorbis $COMMON
+          cmake --build build-vorbis -j4 --target install
+          echo "::endgroup::"
+
+          echo "::group::openal"
+          cmake -S openal -B build-al $COMMON -DLIBTYPE=SHARED -DALSOFT_UTILS=OFF -DALSOFT_EXAMPLES=OFF -DALSOFT_TESTS=OFF -DALSOFT_INSTALL_EXAMPLES=OFF -DALSOFT_INSTALL_UTILS=OFF
+          cmake --build build-al -j4 --target install
+          echo "::endgroup::"
+
+          echo "::group::SDL2"
+          cmake -S SDL -B build-sdl $COMMON -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST=OFF -DSDL_TESTS=OFF
+          cmake --build build-sdl -j4 --target install
+          echo "::endgroup::"
+
+          echo "::group::SDL2_image"
+          cmake -S SDL_image -B build-sdlimage $COMMON -DSDL2IMAGE_VENDORED=OFF -DSDL2IMAGE_BACKEND_STB=ON -DSDL2IMAGE_JPG=ON -DSDL2IMAGE_PNG=ON -DSDL2IMAGE_AVIF=OFF -DSDL2IMAGE_JXL=OFF -DSDL2IMAGE_TIF=OFF -DSDL2IMAGE_WEBP=OFF -DSDL2IMAGE_SAMPLES=OFF -DSDL2IMAGE_TESTS=OFF
+          cmake --build build-sdlimage -j4 --target install
+          echo "::endgroup::"
+
+          echo "::group::gl4es"
+          (cd gl4es && "$NDK/ndk-build" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk APP_PLATFORM=android-$API APP_ABI=$ABI APP_CFLAGS=-fPIC NDK_OUT=./obj NDK_LIBS_OUT=./libs -j4)
+          GLSO=$(find gl4es -name libGL.so 2>/dev/null | head -1 || true)
+          GLA=$(find gl4es -name libGL.a 2>/dev/null | head -1 || true)
+          if [ -n "$GLSO" ]; then
+            cp "$GLSO" "$PREFIX/lib/libGL.so"
+          else
+            test -n "$GLA" || { echo "ERROR: gl4es produced neither libGL.so nor libGL.a"; exit 1; }
+            echo "Converting $GLA to shared libGL.so"
+            CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android$API-clang"
+            "$CC" -shared -o "$PREFIX/lib/libGL.so" -Wl,--whole-archive "$GLA" -Wl,--no-whole-archive -Wl,-soname,libGL.so -llog -ldl -lm -lEGL -lGLESv2
+          fi
+          ls -la "$PREFIX/lib/libGL.so"
+          echo "::endgroup::"
+
+          echo "PREFIX=$PREFIX" >> "$GITHUB_ENV"
+
+      - name: Generate Android project files
+        run: |
+          set -e
+          A=android
+          mkdir -p $A/native $A/app/src/main/java/org/assaultcube/android $A/app/src/main/assets $A/app/src/main/jniLibs/$ABI
+          cp -r deps/SDL/android-project/app/src/main/java/org/libsdl $A/app/src/main/java/org/
+
+          cat > $A/settings.gradle <<'GRADLE_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AssaultCube"
+          include ':app'
+          GRADLE_EOF
+
+          cat > $A/build.gradle <<'GRADLE_EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          GRADLE_EOF
+
+          cat > $A/gradle.properties <<'GRADLE_EOF'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=false
+          GRADLE_EOF
+
+          cat > $A/app/build.gradle <<'GRADLE_EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'org.assaultcube.android'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'org.assaultcube.android'
+                  minSdk 24
+                  targetSdk 33
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a' }
+              }
+              packaging {
+                  jniLibs { useLegacyPackaging = true }
+              }
+          }
+          GRADLE_EOF
+
+          cat > $A/app/src/main/AndroidManifest.xml <<'XML_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <application
+                  android:label="AssaultCube"
+                  android:allowBackup="false"
+                  android:hardwareAccelerated="true"
+                  android:usesCleartextTraffic="true">
+                  <activity
+                      android:name=".LauncherActivity"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="false"
+                      android:launchMode="singleTask"
+                      android:screenOrientation="sensorLandscape"
+                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+                      android:configChanges="keyboardHidden|keyboard|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|navigation|density|layoutDirection|locale" />
+              </application>
+          </manifest>
+          XML_EOF
+
+          cat > $A/app/src/main/java/org/assaultcube/android/MainActivity.java <<'JAVA_EOF'
+          package org.assaultcube.android;
+
+          import org.libsdl.app.SDLActivity;
+
+          public class MainActivity extends SDLActivity {
+          }
+          JAVA_EOF
+
+          cat > $A/app/src/main/java/org/assaultcube/android/LauncherActivity.java <<'JAVA_EOF'
+          package org.assaultcube.android;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.res.AssetManager;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.widget.TextView;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileNotFoundException;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          public class LauncherActivity extends Activity {
+              private TextView status;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  status = new TextView(this);
+                  status.setGravity(Gravity.CENTER);
+                  status.setTextSize(18);
+                  status.setText("Preparing game data (first run only)...");
+                  setContentView(status);
+                  new Thread(new Runnable() {
+                      public void run() {
+                          try {
+                              prepare();
+                              runOnUiThread(new Runnable() {
+                                  public void run() {
+                                      startActivity(new Intent(LauncherActivity.this, MainActivity.class));
+                                      finish();
+                                  }
+                              });
+                          } catch (final Exception e) {
+                              runOnUiThread(new Runnable() {
+                                  public void run() { status.setText("Error: " + e); }
+                              });
+                          }
+                      }
+                  }).start();
+              }
+
+              private void prepare() throws Exception {
+                  File dst = getExternalFilesDir(null);
+                  if (dst == null) dst = getFilesDir();
+                  String ver = String.valueOf(getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime);
+                  File marker = new File(dst, "assets_version.txt");
+                  if (marker.exists() && ver.equals(readText(marker))) return;
+                  String[] dirs = {"packages", "config", "bot"};
+                  for (String d : dirs) copyAsset(d, new File(dst, d));
+                  OutputStream os = new FileOutputStream(marker);
+                  os.write(ver.getBytes());
+                  os.close();
+              }
+
+              private String readText(File f) throws IOException {
+                  InputStream in = new FileInputStream(f);
+                  byte[] buf = new byte[256];
+                  int n = in.read(buf);
+                  in.close();
+                  return n > 0 ? new String(buf, 0, n) : "";
+              }
+
+              private void copyAsset(String path, File out) throws IOException {
+                  AssetManager am = getAssets();
+                  String[] children = am.list(path);
+                  if (children != null && children.length > 0) {
+                      out.mkdirs();
+                      for (String c : children) copyAsset(path + "/" + c, new File(out, c));
+                  } else {
+                      File parent = out.getParentFile();
+                      if (parent != null) parent.mkdirs();
+                      try (InputStream in = am.open(path); OutputStream os = new FileOutputStream(out)) {
+                          byte[] buf = new byte[65536];
+                          int n;
+                          while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                      } catch (FileNotFoundException e) {
+                          out.mkdirs();
+                      }
+                  }
+              }
+          }
+          JAVA_EOF
+
+          cat > $A/native/android_glue.cpp <<'CPP_EOF'
+          // Glue between Android/SDL2 and the AssaultCube sources.
+          #define SDL_MAIN_HANDLED
+          #include <SDL.h>
+          #include <dlfcn.h>
+          #include <stdlib.h>
+          #include <unistd.h>
+
+          // AssaultCube's own main() is renamed to ac_main() at compile time (see CMakeLists.txt)
+          int ac_main(int argc, char **argv);
+
+          extern "C" {
+
+          void *__real_SDL_GL_GetProcAddress(const char *proc);
+          SDL_GLContext __real_SDL_GL_CreateContext(SDL_Window *window);
+
+          // gl4es on Android must be initialised by hand once the GLES context exists.
+          SDL_GLContext __wrap_SDL_GL_CreateContext(SDL_Window *window)
+          {
+              SDL_GLContext ctx = __real_SDL_GL_CreateContext(window);
+              static bool inited = false;
+              if(ctx && !inited)
+              {
+                  inited = true;
+                  void *gl = dlopen("libGL.so", RTLD_NOW);
+                  if(gl)
+                  {
+                      typedef void (*initfn)();
+                      initfn f = (initfn)dlsym(gl, "initialize_gl4es");
+                      if(f) f();
+                  }
+              }
+              return ctx;
+          }
+
+          // Route GL extension lookups to gl4es (libGL.so) instead of the raw GLES driver.
+          void *__wrap_SDL_GL_GetProcAddress(const char *proc)
+          {
+              static void *gl = dlopen("libGL.so", RTLD_NOW);
+              if(gl && proc)
+              {
+                  void *p = dlsym(gl, proc);
+                  if(p) return p;
+              }
+              return __real_SDL_GL_GetProcAddress(proc);
+          }
+
+          __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
+          {
+              const char *dir = SDL_AndroidGetExternalStoragePath();
+              if(dir)
+              {
+                  chdir(dir);
+                  setenv("HOME", dir, 1);
+              }
+              setenv("LIBGL_ES", "2", 1);
+              static char arg0[] = "assaultcube";
+              static char *args[] = { arg0, NULL };
+              return ac_main(1, args);
+          }
+
+          }
+          CPP_EOF
+
+          cat > $A/native/CMakeLists.txt <<'CMAKE_EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(assaultcube_android C CXX)
+
+          set(SRC ${AC_ROOT}/source/src)
+          set(ENET ${AC_ROOT}/source/enet)
+
+          # ---- enet (compiled directly, no autotools) ----
+          file(GLOB ENET_SRC ${ENET}/*.c)
+          list(REMOVE_ITEM ENET_SRC ${ENET}/win32.c)
+          add_library(enet STATIC ${ENET_SRC})
+          target_include_directories(enet PUBLIC ${ENET}/include)
+          target_compile_definitions(enet PRIVATE HAS_FCNTL=1 HAS_POLL=1 HAS_GETADDRINFO=1 HAS_GETNAMEINFO=1 HAS_INET_PTON=1 HAS_INET_NTOP=1 HAS_MSGHDR_FLAGS=1 HAS_SOCKLEN_T=1)
+          set_target_properties(enet PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+          # ---- game sources (same list as CLIENT_OBJS in source/src/Makefile) ----
+          set(NAMES
+              crypto audiomanager autodownload client clientgame clients2c command console docs
+              editing entities http log main menus oggstream openal packetqueue physics protocol
+              rendercubes rendergl renderhud rendermodel renderparticles rendertext rndmap
+              scoreboard serverms server serverbrowser shadow soundlocation soundscheduler stream
+              texture tools water weapon wizard world worldio worldlight worldocull worldrender zip
+              bot/bot bot/botmanager bot/bot_ai bot/bot_util bot/bot_waypoint bot/ac_bot bot/ac_bot_ai)
+          set(GAME_SRC)
+          foreach(n ${NAMES})
+              list(APPEND GAME_SRC ${SRC}/${n}.cpp)
+          endforeach()
+
+          set_source_files_properties(${SRC}/main.cpp PROPERTIES COMPILE_DEFINITIONS "SDL_MAIN_HANDLED;main=ac_main")
+
+          # ---- prebuilt libraries ----
+          set(DEPLIBS)
+          foreach(l SDL2 SDL2_image openal vorbisfile vorbis ogg GL)
+              find_library(LIB_${l} NAMES ${l} PATHS ${PREFIX}/lib ${PREFIX}/lib64 NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+              if(NOT LIB_${l})
+                  message(FATAL_ERROR "missing library: ${l}")
+              endif()
+              list(APPEND DEPLIBS ${LIB_${l}})
+          endforeach()
+
+          add_library(main SHARED ${GAME_SRC} ${CMAKE_CURRENT_LIST_DIR}/android_glue.cpp)
+          set_target_properties(main PROPERTIES CXX_STANDARD 14 CXX_STANDARD_REQUIRED OFF CXX_EXTENSIONS ON)
+          target_include_directories(main PRIVATE
+              ${SRC} ${SRC}/bot
+              ${PREFIX}/include ${PREFIX}/include/SDL2 ${PREFIX}/include/AL)
+          target_compile_options(main PRIVATE -O2 -fomit-frame-pointer -fsigned-char -fexceptions -frtti -w)
+          target_link_options(main PRIVATE -Wl,--wrap=SDL_GL_GetProcAddress -Wl,--wrap=SDL_GL_CreateContext)
+          target_link_libraries(main PRIVATE enet ${DEPLIBS} z log android dl)
+          CMAKE_EOF
+
+          echo "Project files generated:"
+          find $A -maxdepth 4 -type f | grep -v libsdl | head -50
+
+      - name: Build game library (libmain.so)
+        run: |
+          set -eo pipefail
+          cmake -S android/native -B build-game \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-$API -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release -DPREFIX="$PREFIX" -DAC_ROOT="$PWD" \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build build-game -j4
+
+      - name: Collect libraries and game data
+        run: |
+          set -e
+          J=android/app/src/main/jniLibs/$ABI
+          cp build-game/libmain.so $J/
+          for l in SDL2 SDL2_image openal vorbisfile vorbis ogg GL; do
+            F=$(find "$PREFIX" -name "lib$l.so" | head -1)
+            test -n "$F" || { echo "missing lib$l.so"; exit 1; }
+            cp "$F" $J/
+          done
+          cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" $J/
+          ls -la $J
+          for d in packages config bot; do
+            test -d "$d" && cp -r "$d" android/app/src/main/assets/ || echo "WARNING: $d not found"
+          done
+          du -sh android/app/src/main/assets
+
+      - name: Build APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AssaultCube-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
